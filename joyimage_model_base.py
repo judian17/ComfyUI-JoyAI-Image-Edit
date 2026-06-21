@@ -29,11 +29,13 @@ def _convert_tensor(tensor, dtype, device):
 
 
 class JoyImageModelBase(BaseModel):
-    """JoyImageEdit model: 6D ref-latent handling + hard-wired guidance rescale.
+    """JoyImageEdit model: ref-latent handling + hard-wired guidance rescale.
 
-    The 6D→5D stacking is done here (not in the transformer) so the
-    transformer remains 5D-in/5D-out. FIXED to use direct concat instead
-    of the stack+rotate intermediate to save VRAM in the hot path.
+    Supports two modes:
+      - **T2I**: no ref_latents in conditioning → ``flat = xc`` (pure noise)
+      - **Editing**: ref_latents present → ``flat = cat([xc, *ref_5d], dim=2)``
+
+    FIXED vs PR: direct concat instead of 6D stack+rotate to save VRAM.
     """
 
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
@@ -88,17 +90,13 @@ class JoyImageModelBase(BaseModel):
         if cross_attn is not None:
             out["c_crossattn"] = conds.CONDRegular(cross_attn)
         ref_latents = kwargs.get("reference_latents", None)
-        if ref_latents is None or len(ref_latents) == 0:
-            raise ValueError(
-                "JoyImageEdit is an edit model: every conditioning (positive AND "
-                "negative) must carry reference_latents. Connect the same image+vae "
-                "into both TextEncodeJoyImageEdit nodes. Empty negative prompts still "
-                "need image+vae wired."
-            )
-        latents = []
-        for lat in ref_latents:
-            latents.append(self.process_latent_in(lat))
-        out["ref_latents"] = conds.CONDList(latents)
+        if ref_latents is not None and len(ref_latents) > 0:
+            # Editing mode: build CONDList from the provided reference latents
+            latents = []
+            for lat in ref_latents:
+                latents.append(self.process_latent_in(lat))
+            out["ref_latents"] = conds.CONDList(latents)
+        # T2I mode: no ref_latents — return without adding any
         return out
 
     def extra_conds_shapes(self, **kwargs):
@@ -149,34 +147,27 @@ class JoyImageModelBase(BaseModel):
             extra_conds[o] = extra
 
         ref_latents = extra_conds.pop("ref_latents", None)
-        if ref_latents is None or len(ref_latents) == 0:
-            raise ValueError(
-                "JoyImageEdit forward requires ref_latents; got none."
-            )
+        has_refs = ref_latents is not None and len(ref_latents) > 0
 
-        # ---- FIXED: direct concat on dim=2 instead of 6D stack+rotate+reshape ----
-        # PR original (wasteful):
-        #   stacked = torch.stack([*ref_5d, xc], dim=1)          # (B,n,C,T,H,W)
-        #   rotated = torch.cat([stacked[:,-1:], stacked[:,:-1]], dim=1)
-        #   flat = rotated.permute(0,2,1,3,4,5).reshape(B,C,n*T,H,W)
-        #
-        # FIXED: concat [xc, *ref_5d] on temporal axis dim=2, zero extra allocs.
         b, c, t_noise, h, w = xc.shape
-        ref_5d = []
-        for r in ref_latents:
-            if r.shape[-3:] != xc.shape[-3:]:
-                raise ValueError(
-                    "JoyImageEdit: reference latent spatial/temporal shape "
-                    "{} must match noise {}.".format(
-                        tuple(r.shape), tuple(xc.shape)
-                    )
-                )
-            ref_5d.append(r.to(device=device, dtype=dtype))
 
-        # noise goes first in the temporal sequence
-        parts = [xc] + ref_5d
-        flat = torch.cat(parts, dim=2)  # (B, C, n_total*T, H, W)
-        n_ref = len(ref_5d)
+        if has_refs:
+            # ---- Editing mode: stack noise + reference latents on temporal axis ----
+            ref_5d = []
+            for r in ref_latents:
+                if r.shape[-3:] != xc.shape[-3:]:
+                    raise ValueError(
+                        "JoyImageEdit: reference latent spatial/temporal shape "
+                        "{} must match noise {}.".format(
+                            tuple(r.shape), tuple(xc.shape)
+                        )
+                    )
+                ref_5d.append(r.to(device=device, dtype=dtype))
+            # noise goes first in the temporal sequence
+            flat = torch.cat([xc] + ref_5d, dim=2)  # (B, C, (1+n_ref)*T, H, W)
+        else:
+            # ---- T2I mode: pure noise, no reference latents ----
+            flat = xc  # (B, C, T, H, W)
 
         if extra_conds:
             raise ValueError(

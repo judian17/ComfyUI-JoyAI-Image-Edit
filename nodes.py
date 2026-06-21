@@ -1,12 +1,17 @@
 # JoyImageEdit user-facing nodes
 # Source: PR #14428, adapted for custom node use
 #
+# Supports both T2I (text-to-image) and image-editing modes:
+#   - T2I mode:        connect clip + prompt only (image/vae optional)
+#   - Editing mode:    connect clip + prompt + vae + image
+#
 # FIXES vs PR:
-#   1. [BATCH] Added batch_size=1 validation to prevent silent errors with batch>1
-#   2. Converted from ComfyExtension API to traditional NODE_CLASS_MAPPINGS
+#   1. [BATCH] batch_size=1 validation (was: silent mismatch)
+#   2. [T2I]   image and vae are optional; omitting them activates T2I mode
 
 import node_helpers
 import comfy.utils
+import torch
 
 
 # fmt: off
@@ -46,12 +51,17 @@ def _find_best_bucket(height: int, width: int) -> tuple:
 
 
 class TextEncodeJoyImageEdit:
-    """Encode an image + text prompt into JoyImageEdit conditioning.
+    """Encode a text prompt (+ optionally an image) into JoyImageEdit conditioning.
 
-    The image is resized to the nearest supported bucket resolution,
-    VAE-encoded for reference latents, and combined with the Qwen3-VL
-    text encoding. Output conditioning carries both cross-attention
-    features and reference_latents required by the JoyImageEdit DiT.
+    Modes:
+      - **T2I (text-to-image)**: connect only ``clip`` + ``prompt``.
+        Leave ``vae`` and ``image`` disconnected.
+      - **Editing**: connect ``clip`` + ``prompt`` + ``vae`` + ``image``.
+        The image is resized to the nearest bucket, VAE-encoded for
+        reference latents, and combined with the Qwen3-VL encoding.
+
+    Output conditioning carries cross-attention features and,
+    in editing mode, ``reference_latents`` required by the JoyImageEdit DiT.
     """
 
     @classmethod
@@ -60,6 +70,8 @@ class TextEncodeJoyImageEdit:
             "required": {
                 "clip": ("CLIP",),
                 "prompt": ("STRING", {"multiline": True, "dynamicPrompts": True}),
+            },
+            "optional": {
                 "vae": ("VAE",),
                 "image": ("IMAGE",),
             },
@@ -70,17 +82,30 @@ class TextEncodeJoyImageEdit:
     FUNCTION = "execute"
     CATEGORY = "advanced/conditioning"
     DESCRIPTION = (
-        "Encodes an image + text prompt into JoyImageEdit conditioning. "
-        "Must be connected to both positive and negative conditioning inputs. "
-        "Currently supports batch_size=1 only."
+        "Encodes prompt (+ optional image) into JoyImageEdit conditioning. "
+        "Omit image+vae for text-to-image; connect both for image editing. "
+        "Editing mode requires batch_size=1."
     )
 
-    def execute(self, clip, prompt, vae, image):
-        # ---- FIX: validate batch size (PR issue #1) ----
+    def execute(self, clip, prompt, vae=None, image=None):
+        # ---- T2I mode: no image, text-only encoding ----
+        if image is None:
+            tokens = clip.tokenize(prompt, images=[])
+            conditioning = clip.encode_from_tokens_scheduled(tokens)
+            # Output a minimal placeholder image for downstream compatibility
+            placeholder = torch.zeros(1, 64, 64, 3, device="cpu")
+            return (conditioning, placeholder)
+
+        # ---- Editing mode: image + text encoding ----
         if image.shape[0] != 1:
             raise ValueError(
-                f"TextEncodeJoyImageEdit currently only supports batch_size=1, "
-                f"got batch_size={image.shape[0]}. Please process images one at a time."
+                f"TextEncodeJoyImageEdit editing mode only supports batch_size=1, "
+                f"got batch_size={image.shape[0]}. Process images one at a time."
+            )
+        if vae is None:
+            raise ValueError(
+                "TextEncodeJoyImageEdit editing mode requires both vae and image. "
+                "Connect a VAELoader and LoadImage, or disconnect both for T2I mode."
             )
 
         samples = image.movedim(-1, 1)
